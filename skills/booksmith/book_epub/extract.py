@@ -6,12 +6,75 @@ from collections import Counter
 
 import pdfplumber
 from pypdf import PdfReader
+from pdfminer.pdfinterp import PDFPageInterpreter
+from pdfplumber.page import PDFPageAggregatorWithMarkedContent
 
 from .common import compact, finding
 from .images import capture
 from .structure import profiles, document_structure, font_style, append_spans, quote_runs
 
 HEADING = re.compile(r'^(?:cap[ií]tulo|chapter|parte|part|se[cç][aã]o|section)\s+(?:\d+|[IVXLCDM]+)\b', re.I)
+
+def pagination_candidates(lines):
+    """Corroborate isolated decimal folios across distinct pages before joining prose."""
+    by_page = {}
+    for line in lines:
+        by_page.setdefault(line['page'], []).append(line)
+    candidates = []
+    for page, rows in by_page.items():
+        if len(rows) < 2:
+            continue
+        for zone, line, neighbour in [('top', rows[0], rows[1]), ('bottom', rows[-1], rows[-2])]:
+            if not line['text'].isascii() or not line['text'].isdecimal():
+                continue
+            height = line['height']
+            edge = line['top'] if zone == 'top' else height - line['bottom']
+            gap = (neighbour['top'] - line['bottom'] if zone == 'top'
+                   else line['top'] - neighbour['bottom'])
+            if edge <= height * .15 and gap >= line['size'] * .6:
+                candidates.append((zone, line))
+    confirmed = set()
+    aligned = {(zone, line['page']): line for zone, line in candidates
+               if line['text'] == str(line['page'])}
+    for (zone, page), line in aligned.items():
+        matches = 0
+        for nearby in range(page - 6, page + 7):
+            peer = aligned.get((zone, nearby))
+            if peer is None:
+                continue
+            vertical = abs(peer['top']/peer['height'] - line['top']/line['height'])
+            horizontal = min(abs(peer[k]/peer['width'] - line[k]/line['width'])
+                             for k in ('x0', 'x1'))
+            if vertical < .005 and horizontal < .015:
+                matches += 1
+        if matches >= 3:
+            confirmed.add(line['id'])
+    return confirmed, {line['id'] for _, line in candidates}
+
+
+class TrackingAggregator(PDFPageAggregatorWithMarkedContent):
+    """Retain declared character spacing between glyphs in one horizontal text run."""
+
+    def render_string(self, textstate, seq, ncs, graphicstate):
+        self.previous_matrix = None
+        self.charspace = textstate.charspace
+        return super().render_string(textstate, seq, ncs, graphicstate)
+
+    def render_char(self, matrix, font, fontsize, scaling, rise, cid, ncs, graphicstate):
+        if self.previous_matrix and self.charspace > 0 and matrix[0] > 0 and matrix[1] == 0:
+            self.advances[self.previous_matrix, matrix] = self.charspace * scaling * matrix[0]
+        self.previous_matrix = matrix
+        return super().render_char(matrix, font, fontsize, scaling, rise, cid, ncs, graphicstate)
+
+
+def tracked_layout(page):
+    # Populate the same pdfplumber layout cache used by chars, curves and images.
+    device = TrackingAggregator(page.pdf.rsrcmgr, pageno=page.page_number, laparams=page.pdf.laparams)
+    device.advances = {}
+    PDFPageInterpreter(page.pdf.rsrcmgr, device).process_page(page.page_obj)
+    page._layout = device.get_result()
+    return device.advances
+
 
 def extract(path):
     lines, findings, transforms, pages, assets, image_sources = [], [], [], [], [], []
@@ -21,6 +84,7 @@ def extract(path):
         reader = None
     with pdfplumber.open(path) as pdf:
         for pi, page in enumerate(pdf.pages, 1):
+            advances = tracked_layout(page)
             chars = [c for c in page.chars if c.get('text', '').strip()]
             if not chars:
                 status = 'fail' if (page.curves or page.rects) and not page.images else 'pass'
@@ -59,7 +123,8 @@ def extract(path):
                         explicit_spaces = [s for s in spaces
                             if abs(s['top'] - char['top']) < 3
                             and row[j-1]['x0'] < s['x0'] < char['x0']]
-                        geometric = gap > max(1.5, size * .18)
+                        tracking = advances.get((row[j-1]['matrix'], char['matrix']), 0)
+                        geometric = gap - tracking > max(1.5, size * .18)
                         if explicit_spaces or geometric:
                             fragment += ' '
                         if explicit_spaces and not geometric:
@@ -108,16 +173,17 @@ def extract(path):
     margin_pages = {}
     for l in lines:
         margin_pages.setdefault((margin(l), l['text']), set()).add(l['page'])
+    folios, possible_folios = pagination_candidates(lines)
     kept = []
     for l in lines:
         zone = margin(l)
-        page_number = bool(zone and re.fullmatch(r'\d+', l['text']) and int(l['text']) == l['page'])
-        repeated_margin = zone and len(margin_pages[(zone, l['text'])]) >= threshold and not HEADING.match(l['text']) and not (l['text'].isupper() and len(l['text']) < 100)
+        page_number = l['id'] in folios
+        repeated_margin = zone and not re.match(r'^\d+(?:\W|$)', l['text']) and len(margin_pages[(zone, l['text'])]) >= threshold and not HEADING.match(l['text']) and not (l['text'].isupper() and len(l['text']) < 100)
         if page_number or repeated_margin:
             l['excluded'] = 'page_number' if page_number else 'repeated_margin'
             transforms.append(dict(kind='exclude_running_matter', source=[l['id']], original=l['text'], reason=l['excluded']))
         else:
-            if zone and re.fullmatch(r'(?:[0-9]+|[ivxlcdmIVXLCDM]+)', l['text']):
+            if (zone or l['id'] in possible_folios) and re.fullmatch(r'(?:[0-9]+|[ivxlcdmIVXLCDM]+)', l['text']):
                 findings.append(finding('unresolved_pagination', 'inconclusive', 'review', 'Possível paginação com offset ou numeral romano; texto mantido.', source=l['id']))
             kept.append(l)
     if not kept:
