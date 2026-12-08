@@ -15,7 +15,7 @@ from xml.etree import ElementTree as ET
 
 from .common import compact, finding, digest
 from .spacing import audit_spacing
-from .evidence import explicit_facts, narrative_facts, isolated, explicit, typographic_facts
+from .evidence import numbered_contents, key, explicit_facts, narrative_facts, isolated, explicit, typographic_facts
 from .package import XHTML, EPUB, chapters, css, navigation_entries
 from .structure import document_structure, profiles, roman_value
 
@@ -47,6 +47,28 @@ def audit_editorial(model):
             source=ids, pages=sorted({by_id[i]['page'] for i in ids}),
             blocks=list(dict.fromkeys(by_source[i]['id'] for i in ids if i in by_source)), **extra))
     facts=explicit_facts(lines)
+    # Compare actual reading destinations with an independently enumerated source TOC.
+    # Require word boundaries for abbreviated labels and advance only on ordered matches.
+    entries = list(numbered_contents(lines))
+    if entries:
+        destinations = []
+        blocks = {block['id']: block for block in model['blocks']}
+        for entry in navigation_entries(model):
+            block = blocks[entry['id']]
+            if block['source']:
+                destinations.append((by_id[block['source'][0]]['page'], key(entry['label'])))
+        cursor = 0
+        for ids, title in entries:
+            page = by_id[ids[0]]['page']
+            label = key(title)
+            for i in range(cursor, len(destinations)):
+                target_page, target = destinations[i]
+                if target_page > page and (target == label or target.startswith(label + ' ')):
+                    cursor = i + 1
+                    break
+            else:
+                emit('inconclusive','review','Entrada do índice numerado sem destino confirmado na ordem original.',
+                     ids, reason='contents_navigation_gap', label=title)
     negatives=narrative_facts(lines)
     repeated=typographic_facts(lines)
     for ident,level in facts['levels'].items():

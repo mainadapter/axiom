@@ -157,3 +157,33 @@ def typographic_facts(lines):
     families=[ls for ls in groups.values() if len({l['page'] for l in ls})>=2]
     largest=max((ls[0]['size'] for ls in families),default=0)
     return {l['id']:1 if l['size']>=largest*.9 else 2 for ls in families for l in ls}
+
+
+def numbered_contents(lines):
+    """Read consecutive numbered entries on a labelled contents page, including wraps."""
+    by_page = defaultdict(list)
+    for line in lines:
+        by_page[line['page']].append(line)
+    for rows in by_page.values():
+        entries = []
+        next_number = 1
+        started = False
+        for line in rows:
+            if key(line['text']) in ('indice', 'sumario', 'contents', 'table of contents'):
+                started = True
+                continue
+            if not started:
+                continue
+            match = re.match(r'^(\d{1,3})\.\s*(\S.*)$', line['text'])
+            if match:
+                if int(match[1]) != next_number:
+                    break
+                next_number += 1
+                entries.append(([line['id']], match[1] + '. ' + match[2]))
+            elif entries and line['text'][:1].islower():
+                ids, label = entries[-1]
+                entries[-1] = (ids + [line['id']], label + ' ' + line['text'])
+            elif line['text'][:1].isupper():
+                entries.append(([line['id']], line['text']))
+        if next_number >= 3:
+            yield from entries
